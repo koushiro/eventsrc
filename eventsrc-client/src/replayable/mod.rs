@@ -27,7 +27,7 @@ type SleepFuture = Pin<Box<time::Sleep>>;
 enum ConnectionState {
     Idle,
     Connecting(ConnectFuture),
-    Streaming(BoxFrameStream),
+    Streaming { stream: BoxFrameStream, last_id: String },
     Waiting(SleepFuture),
     Closed,
 }
@@ -126,18 +126,28 @@ impl EventSource {
         self.connector.connect(self.last_event_id.as_deref())
     }
 
-    fn update_last_event_id_from_stream(&mut self, stream: &BoxFrameStream) {
-        let last_event_id = stream.as_ref().get_ref().last_event_id();
+    fn update_last_event_id_from_stream(
+        &mut self,
+        stream: &BoxFrameStream,
+        last_stream_id: &mut String,
+    ) {
+        let current = stream.as_ref().get_ref().last_event_id();
+        if current == last_stream_id.as_str() {
+            return;
+        }
 
-        if last_event_id.is_empty() {
+        last_stream_id.clear();
+        last_stream_id.push_str(current);
+
+        if current.is_empty() {
             self.last_event_id = None;
-        } else if self.last_event_id.as_deref() != Some(last_event_id) {
+        } else {
             match &mut self.last_event_id {
                 Some(existing) => {
                     existing.clear();
-                    existing.push_str(last_event_id);
+                    existing.push_str(current);
                 },
-                None => self.last_event_id = Some(last_event_id.to_owned()),
+                None => self.last_event_id = Some(current.to_owned()),
             }
         }
     }
@@ -187,14 +197,16 @@ impl Stream for EventSource {
                         return Poll::Pending;
                     },
                     Poll::Ready(Ok(body)) => {
-                        let stream = match this.last_event_id.as_deref() {
-                            Some(last_event_id) => {
-                                eventsrc::FrameStream::new(body).with_last_event_id(last_event_id)
-                            },
-                            None => eventsrc::FrameStream::new(body),
+                        let (stream, last_id) = match this.last_event_id.as_deref() {
+                            Some(last_event_id) => (
+                                eventsrc::FrameStream::new(body).with_last_event_id(last_event_id),
+                                last_event_id.to_owned(),
+                            ),
+                            None => (eventsrc::FrameStream::new(body), String::new()),
                         };
 
-                        this.state = ConnectionState::Streaming(Box::pin(stream));
+                        this.state =
+                            ConnectionState::Streaming { stream: Box::pin(stream), last_id };
                     },
                     Poll::Ready(Err(err)) => {
                         if err.kind() == ErrorKind::Transport
@@ -206,43 +218,45 @@ impl Stream for EventSource {
                         return Poll::Ready(Some(Err(err)));
                     },
                 },
-                ConnectionState::Streaming(mut stream) => match stream.as_mut().poll_next(cx) {
-                    Poll::Pending => {
-                        this.state = ConnectionState::Streaming(stream);
-                        return Poll::Pending;
-                    },
-                    Poll::Ready(Some(Ok(Frame::Retry(delay)))) => {
-                        this.consecutive_failures = 0;
-                        this.server_retry_delay = Some(delay);
-                        this.state = ConnectionState::Streaming(stream);
-                    },
-                    Poll::Ready(Some(Ok(Frame::Event(event)))) => {
-                        this.consecutive_failures = 0;
-                        this.update_last_event_id_from_stream(&stream);
-                        this.state = ConnectionState::Streaming(stream);
-                        return Poll::Ready(Some(Ok(event)));
-                    },
-                    Poll::Ready(Some(Err(StreamError::Protocol(error)))) => {
-                        this.update_last_event_id_from_stream(&stream);
-                        return Poll::Ready(Some(Err(error.into())));
-                    },
-                    Poll::Ready(Some(Err(StreamError::Source(error)))) => {
-                        this.update_last_event_id_from_stream(&stream);
+                ConnectionState::Streaming { mut stream, mut last_id } => {
+                    match stream.as_mut().poll_next(cx) {
+                        Poll::Pending => {
+                            this.state = ConnectionState::Streaming { stream, last_id };
+                            return Poll::Pending;
+                        },
+                        Poll::Ready(Some(Ok(Frame::Retry(delay)))) => {
+                            this.consecutive_failures = 0;
+                            this.server_retry_delay = Some(delay);
+                            this.state = ConnectionState::Streaming { stream, last_id };
+                        },
+                        Poll::Ready(Some(Ok(Frame::Event(event)))) => {
+                            this.consecutive_failures = 0;
+                            this.update_last_event_id_from_stream(&stream, &mut last_id);
+                            this.state = ConnectionState::Streaming { stream, last_id };
+                            return Poll::Ready(Some(Ok(event)));
+                        },
+                        Poll::Ready(Some(Err(StreamError::Protocol(error)))) => {
+                            this.update_last_event_id_from_stream(&stream, &mut last_id);
+                            return Poll::Ready(Some(Err(error.into())));
+                        },
+                        Poll::Ready(Some(Err(StreamError::Source(error)))) => {
+                            this.update_last_event_id_from_stream(&stream, &mut last_id);
 
-                        if this.schedule_reconnect(RetryCause::StreamError) {
+                            if this.schedule_reconnect(RetryCause::StreamError) {
+                                scheduled_reconnect = true;
+                                continue;
+                            }
+
+                            return Poll::Ready(Some(Err(error)));
+                        },
+                        Poll::Ready(None) => {
+                            this.consecutive_failures = 0;
+                            this.update_last_event_id_from_stream(&stream, &mut last_id);
+                            let _ = this.schedule_reconnect(RetryCause::Disconnect);
                             scheduled_reconnect = true;
                             continue;
-                        }
-
-                        return Poll::Ready(Some(Err(error)));
-                    },
-                    Poll::Ready(None) => {
-                        this.consecutive_failures = 0;
-                        this.update_last_event_id_from_stream(&stream);
-                        let _ = this.schedule_reconnect(RetryCause::Disconnect);
-                        scheduled_reconnect = true;
-                        continue;
-                    },
+                        },
+                    }
                 },
                 ConnectionState::Waiting(mut sleep) => match sleep.as_mut().poll(cx) {
                     Poll::Pending => {

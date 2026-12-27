@@ -384,19 +384,75 @@ async fn yielding_an_event_resets_failure_streak_before_subsequent_stream_error(
     assert_eq!(contexts[1].failure_streak, 1);
 }
 
+#[tokio::test]
+async fn manual_set_and_clear_last_event_id_while_streaming_are_preserved_until_stream_updates() {
+    let seen_ids = Arc::new(Mutex::new(Vec::new()));
+    let connector = ScriptedConnector::with_recorded_ids(
+        vec![
+            vec![Ok(Bytes::from_static(b"id: 42\ndata: one\n\ndata: two\n\n"))],
+            vec![Ok(Bytes::from_static(b"data: three\n\nid: 99\ndata: four\n\n"))],
+            vec![Ok(Bytes::from_static(b"data: five\n\n"))],
+        ],
+        Arc::clone(&seen_ids),
+    );
+
+    let mut source =
+        EventSource::new(connector).with_retry_policy(ConstantBackoff::new(Duration::ZERO));
+
+    let one = source.next().await.unwrap().unwrap();
+    assert_eq!(one.data(), "one");
+    assert_eq!(source.last_event_id(), Some("42"));
+
+    // Override while still streaming on connection 1.
+    source.set_last_event_id("manual");
+    let two = source.next().await.unwrap().unwrap();
+    assert_eq!(two.data(), "two");
+    assert_eq!(source.last_event_id(), Some("manual"));
+
+    // Connection 1 reaches EOF -> reconnect must send "manual".
+    let three = source.next().await.unwrap().unwrap();
+    assert_eq!(three.data(), "three");
+    assert_eq!(source.last_event_id(), Some("manual"));
+
+    // Stream emits a new id -> overrides manual value.
+    let four = source.next().await.unwrap().unwrap();
+    assert_eq!(four.data(), "four");
+    assert_eq!(source.last_event_id(), Some("99"));
+
+    // Clear while streaming -> reconnect must omit Last-Event-ID.
+    source.clear_last_event_id();
+    let five = source.next().await.unwrap().unwrap();
+    assert_eq!(five.data(), "five");
+    assert_eq!(source.last_event_id(), None);
+
+    let seen_ids = seen_ids.lock().unwrap();
+    assert_eq!(*seen_ids, vec![None, Some("manual".to_owned()), None]);
+}
+
 #[derive(Debug)]
 struct ScriptedConnector {
     streams: Mutex<VecDeque<Vec<Result<Bytes, Error>>>>,
+    seen_ids: Option<Arc<Mutex<Vec<Option<String>>>>>,
 }
 
 impl ScriptedConnector {
     fn new(streams: Vec<Vec<Result<Bytes, Error>>>) -> Self {
-        Self { streams: Mutex::new(VecDeque::from(streams)) }
+        Self { streams: Mutex::new(VecDeque::from(streams)), seen_ids: None }
+    }
+
+    fn with_recorded_ids(
+        streams: Vec<Vec<Result<Bytes, Error>>>,
+        seen_ids: Arc<Mutex<Vec<Option<String>>>>,
+    ) -> Self {
+        Self { streams: Mutex::new(VecDeque::from(streams)), seen_ids: Some(seen_ids) }
     }
 }
 
 impl Connector for ScriptedConnector {
-    fn connect(&self, _last_event_id: Option<&str>) -> Result<ConnectFuture, Error> {
+    fn connect(&self, last_event_id: Option<&str>) -> Result<ConnectFuture, Error> {
+        if let Some(seen_ids) = &self.seen_ids {
+            seen_ids.lock().unwrap().push(last_event_id.map(str::to_owned));
+        }
         let items = self
             .streams
             .lock()

@@ -12,7 +12,7 @@ use crate::{
 pub(crate) fn freeze_request(builder: RequestBuilder) -> Result<ReplayableRequest, Error> {
     let (client, request) = builder.build_split();
     let mut prototype = request.map_err(|err| {
-        Error::new(ErrorKind::InvalidRequest, "request build failed").set_source(err)
+        Error::new(ErrorKind::InvalidRequest, "request build failed").with_source(err)
     })?;
 
     if !prototype.headers().contains_key(ACCEPT) {
@@ -28,18 +28,6 @@ pub(crate) fn freeze_request(builder: RequestBuilder) -> Result<ReplayableReques
 pub(crate) struct ReplayableRequest {
     client: Client,
     prototype: Request,
-}
-
-impl Clone for ReplayableRequest {
-    fn clone(&self) -> Self {
-        Self {
-            client: self.client.clone(),
-            prototype: self
-                .prototype
-                .try_clone()
-                .expect("replayable requests must remain cloneable"),
-        }
-    }
 }
 
 impl ReplayableRequest {
@@ -81,7 +69,7 @@ impl Connector for ReplayableRequest {
 
         Ok(Box::pin(async move {
             let response = client.execute(request).await.map_err(|err| {
-                Error::new(ErrorKind::Transport, "request execution failed").set_source(err)
+                Error::new(ErrorKind::Transport, "request execution failed").with_source(err)
             })?;
 
             validate_response(&response)?;
