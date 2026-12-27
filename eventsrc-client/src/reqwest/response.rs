@@ -41,17 +41,25 @@ pub(crate) fn validate_response(response: &::reqwest::Response) -> Result<(), Er
             .with_context("status_code", response.status()));
     }
 
-    let content_type = response
-        .headers()
-        .get(::reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
+    let Some(header_value) = response.headers().get(::reqwest::header::CONTENT_TYPE) else {
+        return Err(Error::new(ErrorKind::InvalidResponse, "missing SSE content type"));
+    };
 
-    match content_type {
-        Some(value) if value.contains(SSE_CONTENT_TYPE) => Ok(()),
-        Some(value) => Err(Error::new(ErrorKind::InvalidResponse, "invalid SSE content type")
-            .with_context("content_type", value)),
-        None => Err(Error::new(ErrorKind::InvalidResponse, "missing SSE content type")),
+    let Ok(content_type) = header_value.to_str() else {
+        return Err(Error::new(ErrorKind::InvalidResponse, "invalid SSE content type")
+            .with_context("content_type", String::from_utf8_lossy(header_value.as_bytes())));
+    };
+
+    let is_sse = content_type
+        .split(';')
+        .next()
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case(SSE_CONTENT_TYPE));
+
+    if is_sse {
+        Ok(())
+    } else {
+        Err(Error::new(ErrorKind::InvalidResponse, "invalid SSE content type")
+            .with_context("content_type", content_type))
     }
 }
 

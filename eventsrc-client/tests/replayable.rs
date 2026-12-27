@@ -7,10 +7,12 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
 use eventsrc_client::{
     error::{Error, ErrorKind},
     replayable::{
-        ConstantBackoff, EventSourceExt as _, NeverRetry, RetryCause, RetryContext, RetryPolicy,
+        BoxBodyStream, ConnectFuture, Connector, ConstantBackoff, EventSource, EventSourceExt as _,
+        NeverRetry, RetryCause, RetryContext, RetryPolicy,
     },
 };
 use futures_util::{StreamExt, poll, stream};
@@ -137,6 +139,7 @@ async fn surfaces_parse_errors_without_leaking_core_stream_error() {
         error.message().contains("invalid UTF-8 in SSE data field"),
         "unexpected error: {error:?}"
     );
+    assert!(std::error::Error::source(&error).is_some());
 }
 
 #[tokio::test]
@@ -314,6 +317,95 @@ fn rejects_requests_with_last_event_id_header() {
 
     assert_eq!(error.kind(), ErrorKind::InvalidRequest);
     assert_eq!(error.message(), "last event id header is reserved");
+}
+
+#[tokio::test]
+async fn stream_errors_without_progress_increment_failure_streak_and_exhaust_retries() {
+    let contexts = Arc::new(Mutex::new(Vec::new()));
+    let connector = ScriptedConnector::new(vec![
+        vec![Err(Error::new(ErrorKind::InvalidResponse, "dropped 1"))],
+        vec![Err(Error::new(ErrorKind::InvalidResponse, "dropped 2"))],
+        vec![Err(Error::new(ErrorKind::InvalidResponse, "dropped 3"))],
+    ]);
+
+    let mut source = EventSource::new(connector).with_retry_policy(RecordingPolicy::new(
+        Arc::clone(&contexts),
+        Some(Duration::ZERO),
+        Some(2),
+    ));
+
+    let error = source.next().await.unwrap().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidResponse);
+    assert_eq!(error.message(), "dropped 3");
+
+    let contexts = contexts.lock().unwrap();
+    assert_eq!(contexts.len(), 3);
+    assert_eq!(contexts[0].cause, RetryCause::StreamError);
+    assert_eq!(contexts[0].failure_streak, 1);
+    assert_eq!(contexts[1].cause, RetryCause::StreamError);
+    assert_eq!(contexts[1].failure_streak, 2);
+    assert_eq!(contexts[2].cause, RetryCause::StreamError);
+    assert_eq!(contexts[2].failure_streak, 3);
+}
+
+#[tokio::test]
+async fn yielding_an_event_resets_failure_streak_before_subsequent_stream_error() {
+    let contexts = Arc::new(Mutex::new(Vec::new()));
+    let connector = ScriptedConnector::new(vec![
+        vec![
+            Ok(Bytes::from_static(b"data: first\n\n")),
+            Err(Error::new(ErrorKind::InvalidResponse, "dropped after first")),
+        ],
+        vec![
+            Ok(Bytes::from_static(b"data: second\n\n")),
+            Err(Error::new(ErrorKind::InvalidResponse, "dropped after second")),
+        ],
+    ]);
+
+    let mut source = EventSource::new(connector).with_retry_policy(RecordingPolicy::new(
+        Arc::clone(&contexts),
+        Some(Duration::ZERO),
+        Some(1),
+    ));
+
+    let first = source.next().await.unwrap().unwrap();
+    let second = source.next().await.unwrap().unwrap();
+    let error = source.next().await.unwrap().unwrap_err();
+
+    assert_eq!(first.data(), "first");
+    assert_eq!(second.data(), "second");
+    assert_eq!(error.message(), "dropped after second");
+
+    let contexts = contexts.lock().unwrap();
+    assert_eq!(contexts.len(), 2);
+    assert_eq!(contexts[0].cause, RetryCause::StreamError);
+    assert_eq!(contexts[0].failure_streak, 1);
+    assert_eq!(contexts[1].cause, RetryCause::StreamError);
+    assert_eq!(contexts[1].failure_streak, 1);
+}
+
+#[derive(Debug)]
+struct ScriptedConnector {
+    streams: Mutex<VecDeque<Vec<Result<Bytes, Error>>>>,
+}
+
+impl ScriptedConnector {
+    fn new(streams: Vec<Vec<Result<Bytes, Error>>>) -> Self {
+        Self { streams: Mutex::new(VecDeque::from(streams)) }
+    }
+}
+
+impl Connector for ScriptedConnector {
+    fn connect(&self, _last_event_id: Option<&str>) -> Result<ConnectFuture, Error> {
+        let items = self
+            .streams
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("scripted connector ran out of streams");
+        let body: BoxBodyStream = Box::pin(stream::iter(items));
+        Ok(Box::pin(async move { Ok(body) }))
+    }
 }
 
 #[derive(Clone)]
