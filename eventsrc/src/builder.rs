@@ -97,7 +97,15 @@ impl EventBuilder {
 
     pub(crate) fn set_last_event_id(&mut self, last_event_id: impl AsRef<str>) {
         let bytes = last_event_id.as_ref().as_bytes();
-        self.last_event_id = Bytes::copy_from_slice(bytes);
+        if bytes.is_empty() {
+            self.last_event_id = Bytes::new();
+        } else {
+            self.last_event_id = Bytes::copy_from_slice(bytes);
+        }
+    }
+
+    pub(crate) fn clear_last_event_id(&mut self) {
+        self.last_event_id = Bytes::new();
     }
 
     #[inline]

@@ -396,8 +396,10 @@ async fn manual_set_and_clear_last_event_id_while_streaming_are_preserved_until_
         Arc::clone(&seen_ids),
     );
 
-    let mut source =
-        EventSource::new(connector).with_retry_policy(ConstantBackoff::new(Duration::ZERO));
+    let mut source = EventSource::new(connector)
+        .with_last_event_id("seed")
+        .with_retry_policy(ConstantBackoff::new(Duration::ZERO));
+    assert_eq!(source.last_event_id(), Some("seed"));
 
     let one = source.next().await.unwrap().unwrap();
     assert_eq!(one.data(), "one");
@@ -426,7 +428,87 @@ async fn manual_set_and_clear_last_event_id_while_streaming_are_preserved_until_
     assert_eq!(source.last_event_id(), None);
 
     let seen_ids = seen_ids.lock().unwrap();
-    assert_eq!(*seen_ids, vec![None, Some("manual".to_owned()), None]);
+    assert_eq!(*seen_ids, vec![Some("seed".to_owned()), Some("manual".to_owned()), None]);
+}
+
+#[tokio::test]
+async fn explicit_empty_id_resets_manual_override_when_stream_had_no_id() {
+    let seen_ids = Arc::new(Mutex::new(Vec::new()));
+    let connector = ScriptedConnector::with_recorded_ids(
+        vec![
+            vec![Ok(Bytes::from_static(b"data: one\n\nid:\ndata: next\n\n"))],
+            vec![Ok(Bytes::from_static(b"data: after-reconnect\n\n"))],
+        ],
+        Arc::clone(&seen_ids),
+    );
+
+    let mut source =
+        EventSource::new(connector).with_retry_policy(ConstantBackoff::new(Duration::ZERO));
+
+    let one = source.next().await.unwrap().unwrap();
+    assert_eq!(one.data(), "one");
+    assert_eq!(source.last_event_id(), None);
+
+    source.set_last_event_id("manual");
+    assert_eq!(source.last_event_id(), Some("manual"));
+
+    // Explicit `id:` reset must override the manual value back to empty.
+    let next = source.next().await.unwrap().unwrap();
+    assert_eq!(next.data(), "next");
+    assert_eq!(next.id(), "");
+    assert_eq!(source.last_event_id(), None);
+
+    let after = source.next().await.unwrap().unwrap();
+    assert_eq!(after.data(), "after-reconnect");
+
+    let seen_ids = seen_ids.lock().unwrap();
+    assert_eq!(*seen_ids, vec![None, None]);
+}
+
+#[tokio::test]
+async fn repeated_server_id_overrides_manual_clear_and_replacement() {
+    let seen_ids = Arc::new(Mutex::new(Vec::new()));
+    let connector = ScriptedConnector::with_recorded_ids(
+        vec![
+            vec![Ok(Bytes::from_static(
+                b"id: 42\ndata: one\n\ndata: two\n\nid: 42\ndata: three\n\n",
+            ))],
+            vec![Ok(Bytes::from_static(b"data: four\n\nid: 42\ndata: five\n\n"))],
+            vec![Ok(Bytes::from_static(b"data: six\n\n"))],
+        ],
+        Arc::clone(&seen_ids),
+    );
+
+    let mut source =
+        EventSource::new(connector).with_retry_policy(ConstantBackoff::new(Duration::ZERO));
+
+    let one = source.next().await.unwrap().unwrap();
+    assert_eq!(one.id(), "42");
+
+    // Clear manually, receive event without id (stays cleared), then repeated `id: 42`.
+    source.clear_last_event_id();
+    let two = source.next().await.unwrap().unwrap();
+    assert_eq!(two.id(), "");
+    assert_eq!(source.last_event_id(), None);
+
+    let three = source.next().await.unwrap().unwrap();
+    assert_eq!(three.id(), "42");
+    assert_eq!(source.last_event_id(), Some("42"));
+
+    // Reconnect sends `42`, then replace manually with `"manual"`, then repeated `id: 42`.
+    let four = source.next().await.unwrap().unwrap();
+    assert_eq!(four.id(), "42");
+
+    source.set_last_event_id("manual");
+    let five = source.next().await.unwrap().unwrap();
+    assert_eq!(five.id(), "42");
+    assert_eq!(source.last_event_id(), Some("42"));
+
+    let six = source.next().await.unwrap().unwrap();
+    assert_eq!(six.data(), "six");
+
+    let seen_ids = seen_ids.lock().unwrap();
+    assert_eq!(*seen_ids, vec![None, Some("42".to_owned()), Some("42".to_owned())]);
 }
 
 #[derive(Debug)]

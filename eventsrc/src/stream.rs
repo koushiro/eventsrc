@@ -33,13 +33,23 @@ impl<S> FrameStream<S> {
 
     /// Seeds the stream with an initial effective last-event-id value.
     pub fn with_last_event_id(mut self, last_event_id: impl AsRef<str>) -> Self {
-        self.builder.set_last_event_id(last_event_id);
+        self.set_last_event_id(last_event_id);
         self
     }
 
     /// Returns the current effective last-event-id value.
     pub fn last_event_id(&self) -> &str {
         self.builder.last_event_id()
+    }
+
+    /// Replaces the current effective last-event-id value.
+    pub fn set_last_event_id(&mut self, last_event_id: impl AsRef<str>) {
+        self.builder.set_last_event_id(last_event_id);
+    }
+
+    /// Clears the current effective last-event-id value.
+    pub fn clear_last_event_id(&mut self) {
+        self.builder.clear_last_event_id();
     }
 
     /// Returns the wrapped upstream source.
@@ -138,13 +148,23 @@ impl<S> EventStream<S> {
 
     /// Seeds the underlying protocol stream with an initial last-event-id value.
     pub fn with_last_event_id(mut self, last_event_id: impl AsRef<str>) -> Self {
-        self.inner = self.inner.with_last_event_id(last_event_id);
+        self.set_last_event_id(last_event_id);
         self
     }
 
     /// Returns the current effective last-event-id value.
     pub fn last_event_id(&self) -> &str {
         self.inner.last_event_id()
+    }
+
+    /// Replaces the underlying protocol stream's effective last-event-id value.
+    pub fn set_last_event_id(&mut self, last_event_id: impl AsRef<str>) {
+        self.inner.set_last_event_id(last_event_id);
+    }
+
+    /// Clears the underlying protocol stream's effective last-event-id value.
+    pub fn clear_last_event_id(&mut self) {
+        self.inner.clear_last_event_id();
     }
 
     /// Returns the wrapped protocol-level stream.
@@ -334,5 +354,29 @@ mod tests {
 
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].data(), "hello");
+    }
+
+    #[test]
+    fn streams_support_mutating_and_clearing_last_event_id() {
+        let chunks = stream::iter([Ok::<Vec<u8>, Infallible>(
+            b"data: first\n\nid:\ndata: second\n\n".to_vec(),
+        )]);
+        let mut stream = EventStream::new(chunks);
+
+        let first = stream.next().now_or_never().unwrap().unwrap().unwrap();
+        assert_eq!(first.id(), "");
+
+        stream.set_last_event_id("manual");
+        assert_eq!(stream.last_event_id(), "manual");
+
+        let second = stream.next().now_or_never().unwrap().unwrap().unwrap();
+        assert_eq!(second.data(), "second");
+        assert_eq!(second.id(), "");
+        assert_eq!(stream.last_event_id(), "");
+
+        stream.set_last_event_id("again");
+        assert_eq!(stream.last_event_id(), "again");
+        stream.clear_last_event_id();
+        assert_eq!(stream.last_event_id(), "");
     }
 }
