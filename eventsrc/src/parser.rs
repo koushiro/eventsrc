@@ -2,7 +2,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use memchr::{memchr, memchr2};
 
 const BOM: &[u8; 3] = b"\xEF\xBB\xBF";
-const CF: u8 = b'\r';
+const CR: u8 = b'\r';
 const LF: u8 = b'\n';
 const COLON: u8 = b':';
 const SPACE: u8 = b' ';
@@ -42,11 +42,12 @@ impl RawField {
 pub(crate) struct Parser {
     buf: BytesMut,
     leading_bom_pending: bool,
+    skip_next_lf: bool,
 }
 
 impl Default for Parser {
     fn default() -> Self {
-        Self { buf: BytesMut::default(), leading_bom_pending: true }
+        Self { buf: BytesMut::default(), leading_bom_pending: true, skip_next_lf: false }
     }
 }
 
@@ -68,8 +69,20 @@ impl Parser {
             return None;
         }
 
-        let (line_end, remainder_start) = find_line_boundary(self.buf.as_ref())?;
+        if self.skip_next_lf {
+            if self.buf.is_empty() {
+                return None;
+            }
+
+            if self.buf[0] == LF {
+                self.buf.advance(1);
+            }
+            self.skip_next_lf = false;
+        }
+
+        let (line_end, remainder_start, skip_next_lf) = find_line_boundary(self.buf.as_ref())?;
         let line = self.take_line(line_end, remainder_start);
+        self.skip_next_lf = skip_next_lf;
         Some(parse_line(line))
     }
 
@@ -102,19 +115,19 @@ fn starts_with_bom(bytes: &[u8]) -> Option<bool> {
     }
 }
 
-fn find_line_boundary(bytes: &[u8]) -> Option<(usize, usize)> {
-    let line_end = memchr2(CF, LF, bytes)?;
-    let remainder_start = match bytes[line_end] {
-        LF => line_end + 1,
-        CF => match bytes.get(line_end + 1) {
-            Some(&LF) => line_end + 2,
-            Some(_) => line_end + 1,
-            None => return None,
+fn find_line_boundary(bytes: &[u8]) -> Option<(usize, usize, bool)> {
+    let line_end = memchr2(CR, LF, bytes)?;
+    let (remainder_start, skip_next_lf) = match bytes[line_end] {
+        LF => (line_end + 1, false),
+        CR => match bytes.get(line_end + 1) {
+            Some(&LF) => (line_end + 2, false),
+            Some(_) => (line_end + 1, false),
+            None => (line_end + 1, true),
         },
         _ => unreachable!(),
     };
 
-    Some((line_end, remainder_start))
+    Some((line_end, remainder_start, skip_next_lf))
 }
 
 // Parse a fully delimited SSE line:
@@ -267,10 +280,46 @@ mod tests {
     fn accepts_lf_crlf_and_lone_cr_as_line_endings() {
         let mut parser = Parser::new();
 
-        parser.push(b"data: lf\ndata: crlf\r\ndata: lone-cr\rx");
+        parser.push(b"data: lf\ndata: crlf\r\ndata: lone-cr\r");
         assert_eq!(parser.next(), Some(RawLine::field("data", "lf")));
         assert_eq!(parser.next(), Some(RawLine::field("data", "crlf")));
         assert_eq!(parser.next(), Some(RawLine::field("data", "lone-cr")));
+        assert_eq!(parser.next(), None);
+    }
+
+    #[test]
+    fn handles_split_crlf_across_chunks_including_empty_chunks() {
+        let mut parser = Parser::new();
+
+        parser.push(b"data: hello\r");
+        assert_eq!(parser.next(), Some(RawLine::field("data", "hello")));
+        assert_eq!(parser.next(), None);
+
+        parser.push(b"");
+        assert_eq!(parser.next(), None);
+
+        parser.push(b"\n");
+        assert_eq!(parser.next(), None);
+
+        parser.push(b"\r");
+        assert_eq!(parser.next(), Some(RawLine::Empty));
+        assert_eq!(parser.next(), None);
+
+        parser.push(b"\n");
+        assert_eq!(parser.next(), None);
+    }
+
+    #[test]
+    fn handles_consecutive_lone_cr_across_chunks() {
+        let mut parser = Parser::new();
+
+        parser.push(b"data: hello\r");
+        assert_eq!(parser.next(), Some(RawLine::field("data", "hello")));
+
+        parser.push(b"\r");
+        assert_eq!(parser.next(), Some(RawLine::Empty));
+
+        parser.push(b"\n");
         assert_eq!(parser.next(), None);
     }
 
