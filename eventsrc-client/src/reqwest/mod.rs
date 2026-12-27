@@ -2,7 +2,7 @@ mod request;
 mod response;
 
 pub(crate) use request::freeze_request;
-pub(crate) use response::{into_body_stream, validate_response};
+pub(crate) use response::{body_stream, into_body_stream, validate_response};
 
 use crate::{error::Error, oneshot, replayable};
 
@@ -12,7 +12,7 @@ const LAST_EVENT_ID_HEADER: &str = "Last-Event-ID";
 impl oneshot::EventSourceExt for ::reqwest::Response {
     fn event_source(self) -> Result<oneshot::EventSource, Error> {
         validate_response(&self)?;
-        Ok(oneshot::EventSource::new(into_body_stream(self)))
+        Ok(oneshot::EventSource::new(body_stream(self)))
     }
 }
 

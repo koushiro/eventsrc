@@ -4,7 +4,8 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures_core::stream::{BoxStream, Stream};
+use futures_core::stream::Stream;
+use pin_project_lite::pin_project;
 
 use super::SSE_CONTENT_TYPE;
 use crate::{
@@ -12,17 +13,23 @@ use crate::{
     replayable::BoxBodyStream,
 };
 
-pub(crate) struct ResponseBodyStream {
-    inner: BoxStream<'static, Result<Bytes, ::reqwest::Error>>,
+pin_project! {
+    pub(crate) struct ResponseBodyStream<S> {
+        #[pin]
+        inner: S,
+    }
 }
 
-impl Stream for ResponseBodyStream {
+impl<S> Stream for ResponseBodyStream<S>
+where
+    S: Stream<Item = Result<Bytes, ::reqwest::Error>>,
+{
     type Item = Result<Bytes, Error>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
+        let this = self.project();
 
-        match this.inner.as_mut().poll_next(cx) {
+        match this.inner.poll_next(cx) {
             Poll::Ready(Some(Ok(bytes))) => Poll::Ready(Some(Ok(bytes))),
             Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(Error::new(
                 ErrorKind::InvalidResponse,
@@ -63,7 +70,12 @@ pub(crate) fn validate_response(response: &::reqwest::Response) -> Result<(), Er
     }
 }
 
+pub(crate) fn body_stream(
+    response: ::reqwest::Response,
+) -> impl Stream<Item = Result<Bytes, Error>> + Send + 'static {
+    ResponseBodyStream { inner: response.bytes_stream() }
+}
+
 pub(crate) fn into_body_stream(response: ::reqwest::Response) -> BoxBodyStream {
-    let body = ResponseBodyStream { inner: Box::pin(response.bytes_stream()) };
-    Box::pin(body)
+    Box::pin(body_stream(response))
 }
