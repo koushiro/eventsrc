@@ -323,4 +323,16 @@ mod tests {
         assert!(matches!(item, Some(Ok(_))));
         assert_eq!(stream.last_event_id(), "9");
     }
+
+    #[test]
+    fn event_stream_dispatches_event_ending_with_lone_cr_at_eof() {
+        let stream = stream::iter([Ok::<Vec<u8>, Infallible>(b"data: hello\r\r".to_vec())]);
+        let stream = EventStream::new(stream);
+
+        let items = stream.collect::<Vec<_>>().now_or_never().expect("test stream should not pend");
+        let items = items.into_iter().map(Result::unwrap).collect::<Vec<_>>();
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].data(), "hello");
+    }
 }
