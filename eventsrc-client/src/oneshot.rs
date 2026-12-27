@@ -6,7 +6,7 @@ use std::{
 };
 
 use eventsrc::{Event, EventStream};
-use futures_core::stream::{LocalBoxStream, Stream};
+use futures_core::stream::{BoxStream, Stream};
 
 use crate::error::Error;
 
@@ -44,7 +44,7 @@ where
     }
 }
 
-type BoxEventStream = LocalBoxStream<'static, Result<Event, Error>>;
+type BoxEventStream = BoxStream<'static, Result<Event, Error>>;
 
 /// One-shot SSE event source backed by a single body stream.
 pub struct EventSource {
@@ -61,7 +61,7 @@ impl EventSource {
     /// Creates a one-shot SSE event source from a byte stream body.
     pub fn new<S, B, E>(body: S) -> Self
     where
-        S: Stream<Item = Result<B, E>> + 'static,
+        S: Stream<Item = Result<B, E>> + Send + 'static,
         B: AsRef<[u8]>,
         E: StdError + Send + Sync + 'static,
     {

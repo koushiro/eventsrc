@@ -188,7 +188,6 @@ impl Stream for EventSource {
                             None => eventsrc::FrameStream::new(body),
                         };
 
-                        this.consecutive_failures = 0;
                         this.state = ConnectionState::Streaming(Box::pin(stream));
                     },
                     Poll::Ready(Err(err)) => {
@@ -207,10 +206,12 @@ impl Stream for EventSource {
                         return Poll::Pending;
                     },
                     Poll::Ready(Some(Ok(Frame::Retry(delay)))) => {
+                        this.consecutive_failures = 0;
                         this.server_retry_delay = Some(delay);
                         this.state = ConnectionState::Streaming(stream);
                     },
                     Poll::Ready(Some(Ok(Frame::Event(event)))) => {
+                        this.consecutive_failures = 0;
                         this.update_last_event_id_from_stream(&stream);
                         this.state = ConnectionState::Streaming(stream);
                         return Poll::Ready(Some(Ok(event)));
@@ -230,6 +231,7 @@ impl Stream for EventSource {
                         return Poll::Ready(Some(Err(error)));
                     },
                     Poll::Ready(None) => {
+                        this.consecutive_failures = 0;
                         this.update_last_event_id_from_stream(&stream);
                         let _ = this.schedule_reconnect(RetryCause::Disconnect);
                         scheduled_reconnect = true;

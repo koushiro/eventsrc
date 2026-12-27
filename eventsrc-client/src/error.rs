@@ -171,7 +171,7 @@ impl From<eventsrc::ProtocolError> for Error {
             kind: ErrorKind::Protocol,
             message: Cow::Owned(err.to_string()),
             context: Vec::new(),
-            source: None,
+            source: Some(anyhow::Error::new(err).into_error_source()),
         }
     }
 }
@@ -188,12 +188,7 @@ where
                 context: Vec::new(),
                 source: Some(anyhow::Error::new(e).into_error_source()),
             },
-            eventsrc::StreamError::Protocol(e) => Self {
-                kind: ErrorKind::Protocol,
-                message: Cow::Owned(e.to_string()),
-                context: Vec::new(),
-                source: None,
-            },
+            eventsrc::StreamError::Protocol(e) => Self::from(e),
         }
     }
 }

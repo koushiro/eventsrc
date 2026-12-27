@@ -64,7 +64,7 @@ impl ReplayableRequest {
         request.headers_mut().remove(LAST_EVENT_ID_HEADER);
 
         if let Some(last_event_id) = last_event_id.filter(|value| !value.is_empty()) {
-            let value = HeaderValue::from_str(last_event_id).map_err(|_| {
+            let value = HeaderValue::from_bytes(last_event_id.as_bytes()).map_err(|_| {
                 Error::new(ErrorKind::InvalidRequest, "invalid `Last-Event-ID` header value")
             })?;
             request.headers_mut().insert(LAST_EVENT_ID_HEADER, value);
@@ -88,5 +88,30 @@ impl Connector for ReplayableRequest {
 
             Ok(into_body_stream(response))
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_accepts_non_ascii_utf8_last_event_id() {
+        let client = Client::builder().no_proxy().build().unwrap();
+        let replayable = freeze_request(client.get("http://example.com/events")).unwrap();
+
+        let request = replayable.prepare(Some("事件-42")).unwrap();
+        let header = request.headers().get(LAST_EVENT_ID_HEADER).unwrap();
+
+        assert_eq!(header.as_bytes(), "事件-42".as_bytes());
+    }
+
+    #[test]
+    fn prepare_rejects_control_characters_in_last_event_id() {
+        let client = Client::builder().no_proxy().build().unwrap();
+        let replayable = freeze_request(client.get("http://example.com/events")).unwrap();
+
+        let error = replayable.prepare(Some("bad\r\nid")).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidRequest);
     }
 }
