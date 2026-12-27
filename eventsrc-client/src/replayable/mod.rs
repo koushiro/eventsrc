@@ -131,8 +131,14 @@ impl EventSource {
 
         if last_event_id.is_empty() {
             self.last_event_id = None;
-        } else {
-            self.last_event_id = Some(last_event_id.to_owned());
+        } else if self.last_event_id.as_deref() != Some(last_event_id) {
+            match &mut self.last_event_id {
+                Some(existing) => {
+                    existing.clear();
+                    existing.push_str(last_event_id);
+                },
+                None => self.last_event_id = Some(last_event_id.to_owned()),
+            }
         }
     }
 

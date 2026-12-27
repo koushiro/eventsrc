@@ -25,6 +25,7 @@ backon = { version = "1", default-features = false, features = ["std", "tokio-sl
 bytes = { workspace = true }
 eventsrc = { workspace = true }
 futures-core = { workspace = true }
+pin-project-lite = { workspace = true }
 reqwest = { version = "0.13", features = ["stream"], optional = true }
 tokio = { version = "1", features = ["time"] }
 

@@ -7,11 +7,15 @@ use std::{
 
 use eventsrc::{Event, EventStream};
 use futures_core::stream::{BoxStream, Stream};
+use pin_project_lite::pin_project;
 
 use crate::error::Error;
 
-struct OneshotStream<S> {
-    inner: Pin<Box<EventStream<S>>>,
+pin_project! {
+    struct OneshotStream<S> {
+        #[pin]
+        inner: EventStream<S>,
+    }
 }
 
 impl<S> OneshotStream<S> {
@@ -20,7 +24,7 @@ impl<S> OneshotStream<S> {
         S: Stream<Item = Result<B, E>>,
         B: AsRef<[u8]>,
     {
-        Self { inner: Box::pin(EventStream::new(body)) }
+        Self { inner: EventStream::new(body) }
     }
 }
 
@@ -33,9 +37,9 @@ where
     type Item = Result<Event, Error>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
+        let this = self.project();
 
-        match this.inner.as_mut().poll_next(cx) {
+        match this.inner.poll_next(cx) {
             Poll::Ready(Some(Ok(event))) => Poll::Ready(Some(Ok(event))),
             Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(error.into()))),
             Poll::Ready(None) => Poll::Ready(None),
