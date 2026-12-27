@@ -14,9 +14,11 @@
 //! - [`ExponentialBackoff`] for failure-sensitive backoff
 //! - [`NeverRetry`] to stop reconnecting entirely
 
-use std::{fmt::Debug, time::Duration};
-
-use backon::{BackoffBuilder, ConstantBuilder, ExponentialBuilder};
+use std::{
+    fmt::Debug,
+    hash::{BuildHasher, RandomState},
+    time::Duration,
+};
 
 /// Computes reconnect delays for retryable event source transitions.
 pub trait RetryPolicy: Debug + Send + Sync + 'static {
@@ -95,17 +97,6 @@ impl ConstantBackoff {
             None => delay,
         }
     }
-
-    fn builder(&self, delay: Duration) -> ConstantBuilder {
-        let mut builder = ConstantBuilder::default().with_delay(delay);
-
-        builder = match self.max_retries {
-            Some(max_retries) => builder.with_max_times(max_retries),
-            None => builder.without_max_times(),
-        };
-
-        if self.jitter { builder.with_jitter() } else { builder }
-    }
 }
 
 impl Default for ConstantBackoff {
@@ -124,8 +115,11 @@ impl RetryPolicy for ConstantBackoff {
         match context.cause {
             RetryCause::Disconnect => Some(delay),
             RetryCause::ConnectError | RetryCause::StreamError => {
-                let mut backoff = self.builder(delay).build();
-                backoff.nth(context.failure_streak.saturating_sub(1))
+                let attempt = context.failure_streak.saturating_sub(1);
+                if self.max_retries.is_some_and(|max_retries| attempt >= max_retries) {
+                    return None;
+                }
+                Some(if self.jitter { apply_jitter(delay) } else { delay })
             },
         }
     }
@@ -172,22 +166,6 @@ impl ExponentialBackoff {
             None => delay,
         }
     }
-
-    fn builder(&self, initial_delay: Duration) -> ExponentialBuilder {
-        let mut builder = ExponentialBuilder::default().with_min_delay(initial_delay);
-
-        builder = match self.max_delay {
-            Some(max_delay) => builder.with_max_delay(max_delay),
-            None => builder.without_max_delay(),
-        };
-
-        builder = match self.max_retries {
-            Some(max_retries) => builder.with_max_times(max_retries),
-            None => builder.without_max_times(),
-        };
-
-        if self.jitter { builder.with_jitter() } else { builder }
-    }
 }
 
 impl RetryPolicy for ExponentialBackoff {
@@ -197,11 +175,62 @@ impl RetryPolicy for ExponentialBackoff {
         match context.cause {
             RetryCause::Disconnect => Some(initial_delay),
             RetryCause::ConnectError | RetryCause::StreamError => {
-                let mut backoff = self.builder(initial_delay).build();
-                backoff.nth(context.failure_streak.saturating_sub(1))
+                let attempt = context.failure_streak.saturating_sub(1);
+                if self.max_retries.is_some_and(|max_retries| attempt >= max_retries) {
+                    return None;
+                }
+                let delay = scale_exponential(initial_delay, attempt, self.max_delay);
+                Some(if self.jitter { apply_jitter(delay) } else { delay })
             },
         }
     }
+}
+
+fn scale_exponential(
+    initial_delay: Duration,
+    attempt: usize,
+    max_delay: Option<Duration>,
+) -> Duration {
+    if initial_delay.is_zero() {
+        return Duration::ZERO;
+    }
+
+    let delay = match u32::try_from(attempt) {
+        Ok(shift) if shift < 64 => {
+            let factor = 1u64 << shift;
+            initial_delay
+                .as_nanos()
+                .checked_mul(u128::from(factor))
+                .and_then(|nanos| {
+                    let secs = u64::try_from(nanos / 1_000_000_000).ok()?;
+                    let subsec_nanos = (nanos % 1_000_000_000) as u32;
+                    Some(Duration::new(secs, subsec_nanos))
+                })
+                .unwrap_or(Duration::MAX)
+        },
+        _ => Duration::MAX,
+    };
+
+    match max_delay {
+        Some(max_delay) => delay.min(max_delay),
+        None => delay,
+    }
+}
+
+fn apply_jitter(delay: Duration) -> Duration {
+    let nanos = delay.as_nanos();
+    if nanos <= 1 {
+        return delay;
+    }
+
+    let half = nanos / 2;
+    let span = nanos - half;
+    let random = u128::from(RandomState::new().hash_one(nanos));
+    let jittered = half + (random % (span + 1));
+
+    let secs = (jittered / 1_000_000_000) as u64;
+    let subsec_nanos = (jittered % 1_000_000_000) as u32;
+    Duration::new(secs, subsec_nanos)
 }
 
 /// A reconnect policy that never retries.
@@ -359,5 +388,73 @@ mod tests {
             }),
             None,
         );
+    }
+
+    #[test]
+    fn zero_max_retries_stops_on_first_failure() {
+        let constant = ConstantBackoff::new(Duration::from_millis(10)).with_max_retries(0);
+        let exponential = ExponentialBackoff::new(Duration::from_millis(10)).with_max_retries(0);
+        let ctx =
+            RetryContext { cause: RetryCause::ConnectError, failure_streak: 1, server_retry: None };
+
+        assert_eq!(constant.next_delay(ctx), None);
+        assert_eq!(exponential.next_delay(ctx), None);
+    }
+
+    #[test]
+    fn exponential_backoff_handles_large_failure_streak_without_overflow() {
+        let policy = ExponentialBackoff::new(Duration::from_millis(10))
+            .with_max_delay(Duration::from_secs(30));
+
+        assert_eq!(
+            policy.next_delay(RetryContext {
+                cause: RetryCause::ConnectError,
+                failure_streak: 100,
+                server_retry: None,
+            }),
+            Some(Duration::from_secs(30)),
+        );
+    }
+
+    #[test]
+    fn exponential_backoff_with_zero_initial_delay_stays_zero() {
+        let policy = ExponentialBackoff::new(Duration::ZERO);
+
+        assert_eq!(
+            policy.next_delay(RetryContext {
+                cause: RetryCause::ConnectError,
+                failure_streak: 100,
+                server_retry: None,
+            }),
+            Some(Duration::ZERO),
+        );
+    }
+
+    #[test]
+    fn jitter_stays_within_half_to_full_delay_and_respects_max_delay() {
+        let constant = ConstantBackoff::new(Duration::from_millis(100)).with_jitter();
+        let exponential = ExponentialBackoff::new(Duration::from_millis(100))
+            .with_max_delay(Duration::from_millis(150))
+            .with_jitter();
+
+        for _ in 0..32 {
+            let d1 = constant
+                .next_delay(RetryContext {
+                    cause: RetryCause::ConnectError,
+                    failure_streak: 1,
+                    server_retry: None,
+                })
+                .unwrap();
+            assert!(d1 >= Duration::from_millis(50) && d1 <= Duration::from_millis(100));
+
+            let d2 = exponential
+                .next_delay(RetryContext {
+                    cause: RetryCause::ConnectError,
+                    failure_streak: 3,
+                    server_retry: None,
+                })
+                .unwrap();
+            assert!(d2 >= Duration::from_millis(75) && d2 <= Duration::from_millis(150));
+        }
     }
 }

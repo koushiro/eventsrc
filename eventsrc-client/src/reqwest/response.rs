@@ -35,7 +35,7 @@ where
                 ErrorKind::InvalidResponse,
                 "invalid response body stream",
             )
-            .set_source(error)))),
+            .with_source(error)))),
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         }

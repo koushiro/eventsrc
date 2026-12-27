@@ -20,8 +20,6 @@ default = ["reqwest"]
 reqwest = ["dep:reqwest"]
 
 [dependencies]
-anyhow = "1"
-backon = { version = "1", default-features = false, features = ["std", "tokio-sleep"] }
 bytes = { workspace = true }
 eventsrc = { workspace = true }
 futures-core = { workspace = true }

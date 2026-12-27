@@ -98,6 +98,12 @@ impl EventSource {
         self
     }
 
+    /// Seeds the event source with an initial `Last-Event-ID`.
+    pub fn with_last_event_id(mut self, last_event_id: impl Into<String>) -> Self {
+        self.set_last_event_id(last_event_id);
+        self
+    }
+
     /// Returns the current effective `Last-Event-ID`, if one is stored.
     ///
     /// This value is updated from the SSE stream and reused on future reconnect
@@ -111,7 +117,17 @@ impl EventSource {
     /// This affects the next reconnect attempt and overrides any previously
     /// remembered value until the stream updates it again.
     pub fn set_last_event_id(&mut self, last_event_id: impl Into<String>) {
-        self.last_event_id = Some(last_event_id.into());
+        let last_event_id = last_event_id.into();
+
+        if let ConnectionState::Streaming(stream) = &mut self.state {
+            stream.set_last_event_id(&last_event_id);
+        }
+
+        if last_event_id.is_empty() {
+            self.last_event_id = None;
+        } else {
+            self.last_event_id = Some(last_event_id);
+        }
     }
 
     /// Clears the stored `Last-Event-ID`.
@@ -119,6 +135,9 @@ impl EventSource {
     /// Future reconnect attempts will omit the header until the stream observes
     /// a new event id.
     pub fn clear_last_event_id(&mut self) {
+        if let ConnectionState::Streaming(stream) = &mut self.state {
+            stream.clear_last_event_id();
+        }
         self.last_event_id = None;
     }
 
