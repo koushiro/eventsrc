@@ -209,9 +209,9 @@ EventStream<S>
 oneshot::EventSource
 ```
 
-The type is intentionally concrete rather than public-generic.
+The type is intentionally concrete (`Send`) rather than public-generic.
 
-Internally it erases the specific body stream type into a boxed stream of:
+Internally it erases the specific body stream type into a single pinned boxed stream yielding:
 
 ```rust
 Stream<Item = Result<Event, Error>>
@@ -283,6 +283,7 @@ Replayable mode owns `Last-Event-ID` state.
 It:
 
 - updates the effective id from `FrameStream::last_event_id()`
+- supports seeding and overriding via `with_last_event_id`, `set_last_event_id`, and `clear_last_event_id` (synced directly into the active `FrameStream` when streaming)
 - injects that id into future connection attempts through the connector
 
 The adapter is responsible for encoding this into the backend-specific request shape.
@@ -318,7 +319,7 @@ The client crate currently uses a single public `Error` type with:
 - `ErrorKind`
 - human-readable message
 - optional structured context entries
-- optional source error
+- optional source error (`pub type ErrorSource = Box<dyn std::error::Error + Send + Sync + 'static>`, attached via `Error::with_source`)
 
 This model is used to keep client-layer error handling uniform across:
 

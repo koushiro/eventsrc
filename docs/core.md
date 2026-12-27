@@ -67,12 +67,13 @@ EventStream<S>
 
 ## Public API
 
-Only the following types are part of the intended stable public API:
+Only the following items are part of the intended stable public API:
 
 - `Event`
 - `Frame`
-- `FrameStream<S>`
-- `EventStream<S>`
+- `FrameStream<S>` and `FrameStreamExt`
+- `EventStream<S>` and `EventStreamExt`
+- `ProtocolError` and `StreamError<E>`
 
 Internal implementation details such as raw lines, parser buffers, and builder state are not public.
 
@@ -201,23 +202,22 @@ Stream<Item = Result<Event, StreamError<E>>>
 
 It filters out `Frame::Retry(_)` and yields only `Event`.
 
-#### `last_event_id()`
+#### `last_event_id`
 
-Both `FrameStream` and `EventStream` should expose a read-only accessor:
+Both `FrameStream` and `EventStream` expose `last_event_id` management:
 
 ```rust
 impl<S> FrameStream<S> {
+    pub fn with_last_event_id(self, last_event_id: impl AsRef<str>) -> Self;
     pub fn last_event_id(&self) -> &str;
-}
-
-impl<S> EventStream<S> {
-    pub fn last_event_id(&self) -> &str;
+    pub fn set_last_event_id(&mut self, last_event_id: impl AsRef<str>);
+    pub fn clear_last_event_id(&mut self);
 }
 ```
 
-This returns the current effective last-event-id value as normalized UTF-8.
+`EventStream<S>` mirrors these methods and delegates to its wrapped `FrameStream<S>`.
 
-Although the stream stores this state internally as `Bytes`, the public accessor returns `&str` to match the semantic shape of [`Event::id()`] and avoid leaking the storage type through the API boundary.
+Although the stream stores `last_event_id` internally as `Bytes`, the public accessor returns `&str` to match the semantic shape of [`Event::id()`] and avoid leaking the storage type through the API boundary.
 
 ---
 
@@ -616,7 +616,7 @@ This keeps the protocol-level stream and event-only view separate and simple.
 ### `ProtocolError`
 
 ```rust
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProtocolError { /* private fields */ }
 ```
 
@@ -641,7 +641,7 @@ pub enum StreamError<E> {
 
 ### Public API
 
-- `Event`, `Frame`, `FrameStream`, `EventStream`
+- `Event`, `Frame`, `FrameStream`, `FrameStreamExt`, `EventStream`, `EventStreamExt`, `ProtocolError`, `StreamError`
 - no public parser/builder/raw-line types
 
 ### Event shape

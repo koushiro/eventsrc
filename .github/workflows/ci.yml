@@ -57,7 +57,7 @@ jobs:
       - name: Run cargo clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-  build-default-features:
+  check-features:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -65,19 +65,14 @@ jobs:
       - name: Rust Cache
         uses: swatinem/rust-cache@v2
 
-      - name: Build
-        run: cargo build --workspace --all-targets
+      - name: Check no default features
+        run: cargo check --workspace --lib --no-default-features
 
-  build-all-features:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
+      - name: Check default features
+        run: cargo check --workspace --all-targets
 
-      - name: Rust Cache
-        uses: swatinem/rust-cache@v2
-
-      - name: Build
-        run: cargo build --workspace --all-targets --all-features
+      - name: Check all features
+        run: cargo check --workspace --all-targets --all-features
 
   check-docs:
     runs-on: ubuntu-latest
