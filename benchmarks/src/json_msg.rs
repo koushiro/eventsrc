@@ -1,6 +1,6 @@
 use std::{fmt::Write as _, hint::black_box};
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 
 mod setup;
 
@@ -27,49 +27,56 @@ fn json_msg(c: &mut Criterion) {
         let payload = build_json_msg_payload(events);
 
         for chunk in setup::chunk_cases() {
+            let chunks = setup::payload_chunks(payload.as_slice(), chunk.chunk_size);
             let mut group = c.benchmark_group("json_msg");
 
             group.bench_with_input(
                 format!("eventsource-stream: (events-{events}, {})", chunk.name),
-                &(payload.as_slice(), chunk.chunk_size),
-                |b, (payload, chunk_size)| {
-                    b.iter(|| {
-                        let chunks = setup::payload_chunks(payload, *chunk_size);
-                        black_box(runtime.block_on(setup::consume_eventsource_stream(chunks)))
-                    });
+                &chunks,
+                |b, chunks| {
+                    b.iter_batched(
+                        || chunks.clone(),
+                        |chunks| {
+                            black_box(runtime.block_on(setup::consume_eventsource_stream(chunks)))
+                        },
+                        BatchSize::SmallInput,
+                    );
                 },
             );
 
             group.bench_with_input(
                 format!("sseer: (events-{events}, {})", chunk.name),
-                &(payload.as_slice(), chunk.chunk_size),
-                |b, (payload, chunk_size)| {
-                    b.iter(|| {
-                        let chunks = setup::payload_chunks(payload, *chunk_size);
-                        black_box(runtime.block_on(setup::consume_sseer(chunks)))
-                    });
+                &chunks,
+                |b, chunks| {
+                    b.iter_batched(
+                        || chunks.clone(),
+                        |chunks| black_box(runtime.block_on(setup::consume_sseer(chunks))),
+                        BatchSize::SmallInput,
+                    );
                 },
             );
 
             group.bench_with_input(
                 format!("sse-core: (events-{events}, {})", chunk.name),
-                &(payload.as_slice(), chunk.chunk_size),
-                |b, (payload, chunk_size)| {
-                    b.iter(|| {
-                        let chunks = setup::payload_chunks(payload, *chunk_size);
-                        black_box(runtime.block_on(setup::consume_sse_core(chunks)))
-                    });
+                &chunks,
+                |b, chunks| {
+                    b.iter_batched(
+                        || chunks.clone(),
+                        |chunks| black_box(runtime.block_on(setup::consume_sse_core(chunks))),
+                        BatchSize::SmallInput,
+                    );
                 },
             );
 
             group.bench_with_input(
                 format!("eventsrc: (events-{events}, {})", chunk.name),
-                &(payload.as_slice(), chunk.chunk_size),
-                |b, (payload, chunk_size)| {
-                    b.iter(|| {
-                        let chunks = setup::payload_chunks(payload, *chunk_size);
-                        black_box(runtime.block_on(setup::consume_eventsrc(chunks)))
-                    });
+                &chunks,
+                |b, chunks| {
+                    b.iter_batched(
+                        || chunks.clone(),
+                        |chunks| black_box(runtime.block_on(setup::consume_eventsrc(chunks))),
+                        BatchSize::SmallInput,
+                    );
                 },
             );
 

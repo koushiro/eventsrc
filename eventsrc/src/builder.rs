@@ -1,6 +1,7 @@
 use core::{mem, str, time::Duration};
 
 use bytes::{BufMut, Bytes, BytesMut};
+use memchr::memchr;
 
 use crate::{
     error::{FieldKind, ProtocolError},
@@ -8,37 +9,74 @@ use crate::{
     parser::{RawField, RawLine},
 };
 
+const MULTI_MIN_RESERVE: usize = 256;
+const MULTI_MAX_RESERVE: usize = 4096;
+
 #[derive(Debug, Default)]
-enum DataBuffer {
+enum DataState {
     #[default]
     Empty,
     Single(Bytes),
-    Multi(BytesMut),
+    Multi,
+}
+
+#[derive(Debug)]
+struct DataBuffer {
+    state: DataState,
+    multi_buf: BytesMut,
+    next_reserve: usize,
+}
+
+impl Default for DataBuffer {
+    fn default() -> Self {
+        Self {
+            state: DataState::Empty,
+            multi_buf: BytesMut::new(),
+            next_reserve: MULTI_MIN_RESERVE,
+        }
+    }
+}
+
+#[inline]
+fn reserve_slab(buf: &mut BytesMut, next_reserve: &mut usize, additional: usize) {
+    if buf.capacity() - buf.len() < additional {
+        let target = *next_reserve;
+        *next_reserve = (*next_reserve * 4).min(MULTI_MAX_RESERVE);
+        buf.reserve(additional.max(target));
+    }
 }
 
 impl DataBuffer {
-    fn push(&mut self, value: Bytes) {
-        match self {
-            Self::Empty => *self = Self::Single(value),
-            Self::Single(existing) => {
-                let mut buffer = BytesMut::with_capacity(existing.len() + 1 + value.len());
-                buffer.extend_from_slice(existing.as_ref());
-                buffer.put_u8(b'\n');
-                buffer.extend_from_slice(value.as_ref());
-                *self = Self::Multi(buffer);
+    #[inline]
+    fn push(&mut self, field: RawField<'_>) {
+        match &mut self.state {
+            DataState::Empty => {
+                self.state = DataState::Single(field.into_value_bytes());
             },
-            Self::Multi(buffer) => {
-                buffer.put_u8(b'\n');
-                buffer.extend_from_slice(value.as_ref());
+            DataState::Single(existing) => {
+                let value = field.value();
+                let needed = existing.len() + 1 + value.len();
+                reserve_slab(&mut self.multi_buf, &mut self.next_reserve, needed);
+                self.multi_buf.extend_from_slice(existing.as_ref());
+                self.multi_buf.put_u8(b'\n');
+                self.multi_buf.extend_from_slice(value);
+                self.state = DataState::Multi;
+            },
+            DataState::Multi => {
+                let value = field.value();
+                reserve_slab(&mut self.multi_buf, &mut self.next_reserve, 1 + value.len());
+                self.multi_buf.put_u8(b'\n');
+                self.multi_buf.extend_from_slice(value);
             },
         }
     }
 
+    #[inline]
     fn finish(&mut self) -> Option<Bytes> {
-        match mem::take(self) {
-            Self::Empty => None,
-            Self::Single(value) => Some(value),
-            Self::Multi(buffer) => Some(buffer.freeze()),
+        match mem::take(&mut self.state) {
+            DataState::Empty => None,
+            DataState::Single(value) => Some(value),
+            DataState::Multi => Some(self.multi_buf.split().freeze()),
         }
     }
 }
@@ -51,6 +89,7 @@ pub(crate) struct EventBuilder {
 }
 
 impl EventBuilder {
+    #[inline]
     pub(crate) fn last_event_id(&self) -> &str {
         // SAFETY: last-event-id state is only built from validated UTF-8 or UTF-8 input.
         unsafe { str::from_utf8_unchecked(self.last_event_id.as_ref()) }
@@ -61,7 +100,8 @@ impl EventBuilder {
         self.last_event_id = Bytes::copy_from_slice(bytes);
     }
 
-    pub(crate) fn feed(&mut self, line: RawLine) -> Result<Option<Frame>, ProtocolError> {
+    #[inline]
+    pub(crate) fn feed(&mut self, line: RawLine<'_>) -> Result<Option<Frame>, ProtocolError> {
         match line {
             RawLine::Empty => Ok(self.dispatch().map(Frame::Event)),
             RawLine::Comment => Ok(None),
@@ -69,33 +109,41 @@ impl EventBuilder {
         }
     }
 
-    fn feed_field(&mut self, field: RawField) -> Result<Option<Frame>, ProtocolError> {
+    #[inline]
+    fn feed_field(&mut self, field: RawField<'_>) -> Result<Option<Frame>, ProtocolError> {
         match field.name() {
             // If the field name is "event"
             // Set the event type buffer to the field value.
             b"event" => {
-                let value = field.value_bytes();
-                validate_utf8(FieldKind::Event, value.as_ref())?;
-                self.event = Some(value);
+                let value = field.value();
+                validate_utf8(FieldKind::Event, value)?;
+                if value.is_empty() || value == b"message" {
+                    self.event = None;
+                } else {
+                    self.event = Some(field.into_value_bytes());
+                }
                 Ok(None)
             },
             // If the field name is "data"
             // Append the field value to the data buffer, then append a single U+000A LINE FEED (LF)
             // character to the data buffer.
             b"data" => {
-                let value = field.value_bytes();
-                validate_utf8(FieldKind::Data, value.as_ref())?;
-                self.data.push(value);
+                validate_utf8(FieldKind::Data, field.value())?;
+                self.data.push(field);
                 Ok(None)
             },
             // If the field name is "id"
             // If the field value does not contain U+0000 NULL, then set the last event ID buffer to
             // the field value. Otherwise, ignore the field.
             b"id" => {
-                let value = field.value_bytes();
-                validate_utf8(FieldKind::Id, value.as_ref())?;
-                if !value.contains(&0) {
-                    self.last_event_id = value;
+                let value = field.value();
+                validate_utf8(FieldKind::Id, value)?;
+                if memchr(0, value).is_none() {
+                    if value.is_empty() {
+                        self.last_event_id = Bytes::new();
+                    } else if value != self.last_event_id.as_ref() {
+                        self.last_event_id = field.into_value_bytes();
+                    }
                 }
                 Ok(None)
             },
@@ -112,6 +160,7 @@ impl EventBuilder {
         }
     }
 
+    #[inline]
     fn dispatch(&mut self) -> Option<Event> {
         let data = match self.data.finish() {
             Some(data) => data,
@@ -121,16 +170,13 @@ impl EventBuilder {
             },
         };
 
-        let event = self
-            .event
-            .take()
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(default_event);
+        let event = self.event.take().unwrap_or_else(default_event);
 
         Some(Event { event, data, id: self.last_event_id.clone() })
     }
 }
 
+#[inline]
 fn validate_utf8(field: FieldKind, bytes: &[u8]) -> Result<(), ProtocolError> {
     str::from_utf8(bytes)
         .map(|_| ())
@@ -157,14 +203,40 @@ const fn default_event() -> Bytes {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
+
     use super::*;
+    use crate::parser::Parser;
+
+    fn feed_field(
+        builder: &mut EventBuilder,
+        name: impl AsRef<[u8]>,
+        value: impl AsRef<[u8]>,
+    ) -> Result<Option<Frame>, ProtocolError> {
+        let name = name.as_ref();
+        let value = value.as_ref();
+        let mut raw = Vec::with_capacity(name.len() + value.len() + 3);
+        raw.extend_from_slice(name);
+        if value.is_empty() {
+            raw.extend_from_slice(b":\n");
+        } else {
+            raw.extend_from_slice(b": ");
+            raw.extend_from_slice(value);
+            raw.push(b'\n');
+        }
+
+        let mut parser = Parser::new();
+        parser.push(&raw);
+        let line = parser.next().expect("test line should parse");
+        builder.feed(line)
+    }
 
     #[test]
     fn data_event_and_id_are_normalized() {
         let mut builder = EventBuilder::default();
 
-        assert!(builder.feed(RawLine::field("id", "42")).unwrap().is_none());
-        assert!(builder.feed(RawLine::field("data", "hello")).unwrap().is_none());
+        assert!(feed_field(&mut builder, "id", "42").unwrap().is_none());
+        assert!(feed_field(&mut builder, "data", "hello").unwrap().is_none());
         let frame = builder.feed(RawLine::Empty).unwrap();
 
         match frame {
@@ -181,12 +253,13 @@ mod tests {
     fn multiline_data_is_joined_with_newlines() {
         let mut builder = EventBuilder::default();
 
-        assert!(builder.feed(RawLine::field("data", "alpha")).unwrap().is_none());
-        assert!(builder.feed(RawLine::field("data", "beta")).unwrap().is_none());
+        assert!(feed_field(&mut builder, "data", "alpha").unwrap().is_none());
+        assert!(feed_field(&mut builder, "data", "beta").unwrap().is_none());
+        assert!(feed_field(&mut builder, "data", "gamma").unwrap().is_none());
         let frame = builder.feed(RawLine::Empty).unwrap();
 
         match frame {
-            Some(Frame::Event(event)) => assert_eq!(event.data(), "alpha\nbeta"),
+            Some(Frame::Event(event)) => assert_eq!(event.data(), "alpha\nbeta\ngamma"),
             other => panic!("unexpected frame: {other:?}"),
         }
     }
@@ -195,8 +268,8 @@ mod tests {
     fn event_name_defaults_to_message_when_empty() {
         let mut builder = EventBuilder::default();
 
-        assert!(builder.feed(RawLine::field("event", "")).unwrap().is_none());
-        assert!(builder.feed(RawLine::field("data", "payload")).unwrap().is_none());
+        assert!(feed_field(&mut builder, "event", "").unwrap().is_none());
+        assert!(feed_field(&mut builder, "data", "payload").unwrap().is_none());
         let frame = builder.feed(RawLine::Empty).unwrap();
 
         match frame {
@@ -209,7 +282,7 @@ mod tests {
     fn retry_is_emitted_as_control_frame() {
         let mut builder = EventBuilder::default();
 
-        let frame = builder.feed(RawLine::field("retry", "1500")).unwrap();
+        let frame = feed_field(&mut builder, "retry", "1500").unwrap();
         assert_eq!(frame, Some(Frame::Retry(Duration::from_millis(1500))));
     }
 
@@ -217,15 +290,15 @@ mod tests {
     fn invalid_retry_is_ignored() {
         let mut builder = EventBuilder::default();
 
-        assert!(builder.feed(RawLine::field("retry", "oops")).unwrap().is_none());
+        assert!(feed_field(&mut builder, "retry", "oops").unwrap().is_none());
     }
 
     #[test]
     fn invalid_retry_with_plus_or_whitespace_is_ignored() {
         let mut builder = EventBuilder::default();
 
-        assert!(builder.feed(RawLine::field("retry", "+1")).unwrap().is_none());
-        assert!(builder.feed(RawLine::field("retry", "1 ")).unwrap().is_none());
+        assert!(feed_field(&mut builder, "retry", "+1").unwrap().is_none());
+        assert!(feed_field(&mut builder, "retry", "1 ").unwrap().is_none());
     }
 
     #[test]
@@ -233,7 +306,7 @@ mod tests {
         let mut builder = EventBuilder::default();
 
         builder.set_last_event_id("42");
-        assert!(builder.feed(RawLine::field("id", "bad\0id")).unwrap().is_none());
+        assert!(feed_field(&mut builder, "id", "bad\0id").unwrap().is_none());
         assert_eq!(builder.last_event_id(), "42");
     }
 
@@ -244,7 +317,7 @@ mod tests {
 
         let mut builder = EventBuilder::default();
 
-        let error = builder.feed(RawLine::field("data", Bytes::from_static(&[0xff]))).unwrap_err();
+        let error = feed_field(&mut builder, "data", [0xff]).unwrap_err();
         assert!(error.to_string().contains("invalid UTF-8 in SSE data field"));
         assert!(error.source().is_some());
     }
@@ -253,7 +326,53 @@ mod tests {
     fn empty_dispatch_without_data_produces_no_event() {
         let mut builder = EventBuilder::default();
 
-        assert!(builder.feed(RawLine::field("event", "update")).unwrap().is_none());
+        assert!(feed_field(&mut builder, "event", "update").unwrap().is_none());
         assert!(builder.feed(RawLine::Empty).unwrap().is_none());
+    }
+
+    #[test]
+    fn consecutive_multiline_events_remain_independent_when_reusing_slab() {
+        let mut builder = EventBuilder::default();
+
+        assert!(feed_field(&mut builder, "data", "a1").unwrap().is_none());
+        assert!(feed_field(&mut builder, "data", "a2").unwrap().is_none());
+        let first = match builder.feed(RawLine::Empty).unwrap() {
+            Some(Frame::Event(event)) => event,
+            other => panic!("unexpected frame: {other:?}"),
+        };
+
+        assert!(feed_field(&mut builder, "data", "b1").unwrap().is_none());
+        assert!(feed_field(&mut builder, "data", "b2").unwrap().is_none());
+        let second = match builder.feed(RawLine::Empty).unwrap() {
+            Some(Frame::Event(event)) => event,
+            other => panic!("unexpected frame: {other:?}"),
+        };
+
+        assert_eq!(first.data(), "a1\na2");
+        assert_eq!(second.data(), "b1\nb2");
+    }
+
+    #[test]
+    fn handles_explicit_message_event_and_id_reuse_or_reset() {
+        let mut builder = EventBuilder::default();
+
+        assert!(feed_field(&mut builder, "event", "message").unwrap().is_none());
+        assert!(feed_field(&mut builder, "id", "same").unwrap().is_none());
+        assert!(feed_field(&mut builder, "id", "same").unwrap().is_none());
+        assert!(feed_field(&mut builder, "data", "one").unwrap().is_none());
+        let first = match builder.feed(RawLine::Empty).unwrap() {
+            Some(Frame::Event(event)) => event,
+            other => panic!("unexpected frame: {other:?}"),
+        };
+        assert_eq!(first.event(), "message");
+        assert_eq!(first.id(), "same");
+
+        assert!(feed_field(&mut builder, "id", "").unwrap().is_none());
+        assert!(feed_field(&mut builder, "data", "two").unwrap().is_none());
+        let second = match builder.feed(RawLine::Empty).unwrap() {
+            Some(Frame::Event(event)) => event,
+            other => panic!("unexpected frame: {other:?}"),
+        };
+        assert_eq!(second.id(), "");
     }
 }
